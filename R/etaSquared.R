@@ -67,6 +67,22 @@ etaSquared <- function(x, type = 2, anova = FALSE) {
     stop("type must be equal to 1,2 or 3")
   }
 
+  w <- x$weights
+
+  weighted_sum_sq <- function(values) {
+    if (is.null(w)) {
+      sum(values^2)
+    } else {
+      sum(w * values^2)
+    }
+  }
+
+  weighted_total_ss <- function() {
+    y <- x$model[, 1]
+    y_mean <- if (is.null(w)) mean(y) else stats::weighted.mean(y, w)
+    weighted_sum_sq(y - y_mean)
+  }
+
   if (type == 1) {
     ss <- anova(x)[, "Sum Sq", drop = FALSE] # Type 1 SS
     ss.res <- ss[dim(ss)[1], ] # Full model RSS
@@ -76,8 +92,30 @@ etaSquared <- function(x, type = 2, anova = FALSE) {
   } else {
     if (type == 2) {
       # get the residual and total sum of squares
-      ss.tot <- sum((x$model[, 1] - mean(x$model[, 1]))^2)
-      ss.res <- sum((x$residuals)^2)
+      ss.tot <- weighted_total_ss()
+      ss.res <- weighted_sum_sq(x$residuals)
+      off <- stats::model.offset(x$model)
+
+      fit_submodel_rss <- function(sub_terms) {
+        term_vars <- rownames(attr(sub_terms, "factors"))
+        sub_contrasts <- if (length(x$contrasts) > 0L) {
+          kept <- x$contrasts[intersect(names(x$contrasts), term_vars)]
+          if (length(kept) > 0L) kept else NULL
+        } else {
+          NULL
+        }
+        mm <- stats::model.matrix(sub_terms, x$model, contrasts.arg = sub_contrasts)
+        y_resp <- stats::model.response(x$model)
+        if (!is.null(off)) {
+          y_resp <- y_resp - off
+        }
+        fit <- if (is.null(w)) {
+          stats::lm.fit(mm, y_resp)
+        } else {
+          stats::lm.wfit(mm, y_resp, w)
+        }
+        weighted_sum_sq(fit$residuals)
+      }
 
       # get information about how terms depend on variables (1st row is the DV, so drop it)
       terms <- attr(x$terms, "factors")[-1, , drop = FALSE]
@@ -96,16 +134,16 @@ etaSquared <- function(x, type = 2, anova = FALSE) {
         dependent.terms <- which(apply(terms[vars.this.term, , drop = FALSE], 2, prod) > 0)
 
         # null model removes all of the dependent terms
-        m0 <- stats::lm(x$terms[-dependent.terms], x$model) # remove all of these
+        rss0 <- fit_submodel_rss(x$terms[-dependent.terms])
 
         # terms with higher order terms need a separate alternative model...
         if (length(dependent.terms) > 1) {
-          m1 <- stats::lm(x$terms[-setdiff(dependent.terms, i)], x$model) # remove all except i-th term
-          ss[i] <- anova(m0, m1)$`Sum of Sq`[2] # get the ss value
+          rss1 <- fit_submodel_rss(x$terms[-setdiff(dependent.terms, i)])
+          ss[i] <- rss0 - rss1
 
           # terms without higher order dependent terms can be directly compared to the full model...
         } else {
-          ss[i] <- anova(m0, x)$`Sum of Sq`[2]
+          ss[i] <- rss0 - ss.res
         }
       }
     } else {
@@ -113,7 +151,7 @@ etaSquared <- function(x, type = 2, anova = FALSE) {
         mod <- stats::drop1(x, scope = x$terms)
         ss <- mod[-1, "Sum of Sq", drop = FALSE] # Type 3 SS
         ss.res <- mod[1, "RSS"] # residual SS
-        ss.tot <- sum((x$model[, 1] - mean(x$model[, 1]))^2)
+        ss.tot <- weighted_total_ss()
         ss <- as.matrix(ss) # later code assumes ss is a matrix
       } else {
         stop("type must be equal to 1,2 or 3")
